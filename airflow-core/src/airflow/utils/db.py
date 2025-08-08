@@ -650,11 +650,34 @@ def _create_db_from_orm(session):
         log.info("Pool status: %s", engine.pool.status())
         log.info("Creating metadata")
         Base.metadata.create_all(engine)
+
         # stamp the migration head
         log.info("Getting alembic config")
         config = _get_alembic_config()
-        log.info("Stamping migration head")
-        command.stamp(config, "head")
+
+        # By default, MySQL runs with autocommit mode enabled. This means that, when not otherwise inside a transaction,
+        # each statement is atomic, as if it were surrounded by START TRANSACTION and COMMIT. You cannot use ROLLBACK to
+        # undo the effect; however, if an error occurs during statement execution, the statement is rolled back.
+        # More information here:
+        # https://dev.mysql.com/doc/refman/8.4/en/commit.html
+        # https://docs.sqlalchemy.org/en/20/changelog/migration_20.html#migration-20-autocommit
+        # FIX for MySQL 8.4 + SQLAlchemy 2.0 metadata lock issue
+        if "mysql" in settings.SQL_ALCHEMY_CONN.lower():
+            log.info("MySQL detected, using AUTOCOMMIT for alembic stamp")
+            # Create connection with AUTOCOMMIT and pass it to Alembic
+            # This connection will be picked up by env.py via config.attributes
+            conn = engine.execution_options(isolation_level="AUTOCOMMIT").connect()
+            try:
+                config.attributes["connection"] = conn
+                log.info("Stamping migration head with AUTOCOMMIT connection")
+                command.stamp(config, "head")
+            finally:
+                conn.close()
+        else:
+            # Non-MySQL databases use normal transaction mode
+            log.info("Stamping migration head")
+            command.stamp(config, "head")
+
         log.info("Airflow database tables created")
 
 
