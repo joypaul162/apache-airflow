@@ -24,10 +24,13 @@ import itertools
 import json
 import logging
 import os
+import signal
 import sys
 import time
+import traceback
 import warnings
 from collections.abc import Callable, Generator, Iterable, Iterator, Sequence
+from contextlib import contextmanager
 from tempfile import gettempdir
 from typing import (
     TYPE_CHECKING,
@@ -95,6 +98,46 @@ _REVISION_HEADS_MAP: dict[str, str] = {
     "3.0.3": "fe199e1abd77",
     "3.1.0": "808787349f22",
 }
+
+
+class TimeoutException(Exception):
+    """Exception raised when a timeout occurs."""
+
+
+@contextmanager
+def timeout_with_traceback(seconds, message="Operation timed out"):
+    """
+    Raise a TimeoutException after specified seconds.
+
+    Logs the full call stack when timeout occurs.
+
+    Note: This uses SIGALRM and only works on Unix systems (not Windows).
+    """
+
+    def timeout_handler(signum, frame):
+        # Capture the full call stack
+        stack_trace = "".join(traceback.format_stack(frame))
+
+        # Log the timeout and stack trace
+        log.error(
+            "\n%s after %s seconds\nFull call stack at timeout:\n%s",
+            message,
+            seconds,
+            stack_trace,
+        )
+
+        raise TimeoutException(message)
+
+    # Set the signal handler
+    old_handler = signal.signal(signal.SIGALRM, timeout_handler)
+    signal.alarm(seconds)
+
+    try:
+        yield
+    finally:
+        # Cancel the alarm and restore the old handler
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, old_handler)
 
 
 @provide_session
@@ -573,16 +616,68 @@ def get_default_connections():
 
 def _create_db_from_orm(session):
     log.info("Creating Airflow database tables from the ORM")
+    import sys
+    import threading
+    import traceback
+
     from alembic import command
 
     from airflow.models.base import Base
 
+    if os.environ.get("SQLALCHEMY_ENGINE_DEBUG", None):
+        import faulthandler
+
+        # Enable SQLA debug logging
+        logging.getLogger("sqlalchemy.engine").setLevel(logging.DEBUG)
+
+        # Enable Fault Handler
+        faulthandler.enable(file=sys.stderr, all_threads=True)
+
+        # Print Active Threads and Stack Traces Periodically
+        def dump_stacks():
+            while True:
+                for thread_id, frame in sys._current_frames().items():
+                    log.info("\nThread %s stack:", thread_id)
+                    traceback.print_stack(frame)
+                time.sleep(300)
+
+        threading.Thread(target=dump_stacks, daemon=True).start()
+
+    log.info("Creating context")
     with create_global_lock(session=session, lock=DBLocks.MIGRATIONS):
+        log.info("Binding engine")
         engine = session.get_bind().engine
+        log.info("Pool status: %s", engine.pool.status())
+        log.info("Creating metadata")
         Base.metadata.create_all(engine)
+
         # stamp the migration head
+        log.info("Getting alembic config")
         config = _get_alembic_config()
-        command.stamp(config, "head")
+
+        # By default, MySQL runs with autocommit mode enabled. This means that, when not otherwise inside a transaction,
+        # each statement is atomic, as if it were surrounded by START TRANSACTION and COMMIT. You cannot use ROLLBACK to
+        # undo the effect; however, if an error occurs during statement execution, the statement is rolled back.
+        # More information here:
+        # https://dev.mysql.com/doc/refman/8.4/en/commit.html
+        # https://docs.sqlalchemy.org/en/20/changelog/migration_20.html#migration-20-autocommit
+        # FIX for MySQL 8.4 + SQLAlchemy 2.0 metadata lock issue
+        if "mysql" in settings.SQL_ALCHEMY_CONN.lower():
+            log.info("MySQL detected, using AUTOCOMMIT for alembic stamp")
+            # Create connection with AUTOCOMMIT and pass it to Alembic
+            # This connection will be picked up by env.py via config.attributes
+            conn = engine.execution_options(isolation_level="AUTOCOMMIT").connect()
+            try:
+                config.attributes["connection"] = conn
+                log.info("Stamping migration head with AUTOCOMMIT connection")
+                command.stamp(config, "head")
+            finally:
+                conn.close()
+        else:
+            # Non-MySQL databases use normal transaction mode
+            log.info("Stamping migration head")
+            command.stamp(config, "head")
+
         log.info("Airflow database tables created")
 
 
@@ -596,10 +691,11 @@ def initdb(session: Session = NEW_SESSION):
     import_all_models()
 
     db_exists = _get_current_revision(session)
-    if db_exists:
-        upgradedb(session=session)
-    else:
-        _create_db_from_orm(session=session)
+    with timeout_with_traceback(60 * 20, "DB upgrade/creation timed out."):
+        if db_exists:
+            upgradedb(session=session)
+        else:
+            _create_db_from_orm(session=session)
 
     external_db_manager.initdb(session)
     # Add default pool & sync log_template
